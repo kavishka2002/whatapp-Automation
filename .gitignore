@@ -1,0 +1,10 @@
+node_modules/
+out/
+release/
+resources/browser/*
+!resources/browser/
+!resources/browser/README.md
+dist/
+coverage/
+*.log
+.env

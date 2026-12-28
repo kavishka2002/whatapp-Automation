@@ -1,0 +1,1 @@
+The postinstall script copies a cached Puppeteer Chrome runtime into this folder when one is available. If no runtime is staged, the packaged app checks the standard Google Chrome and Microsoft Edge install locations.
