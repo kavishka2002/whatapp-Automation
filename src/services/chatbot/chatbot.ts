@@ -8,6 +8,7 @@ type Sender = (number: string, body: string) => Promise<string | void>
 type Confirmed = (orderCode: string) => Promise<void>
 type PromptRemover = (number: string, messageId: string) => Promise<void>
 type PollSender = (number: string, question: string, options: string[]) => Promise<string | void>
+type InvoiceSender = (number:string,customerId:number,invoice:{orderCode:string;customerName:string;totalCents:number;items:Array<{name:string;detail:string}>;note:string;caption:string})=>Promise<void>
 type LayoutMode = 'normal' | 'booklet' | 'photo_grid' | 'nup'
 type SettingsScope = 'same' | 'separate'
 type CustomerLanguage = 'si' | 'en'
@@ -54,6 +55,7 @@ export class ChatbotService {
     private removePrompt?: PromptRemover,
     private sendPoll?: PollSender,
     private sendOrderQr?: (orderCode: string) => Promise<void>,
+    private sendInvoice?: InvoiceSender,
   ) {}
 
   private async reply(number: string, customerId: number, body: string) {
@@ -816,7 +818,11 @@ export class ChatbotService {
       ? `මුද්‍රණ ඇණවුමේ සාරාංශය\nOrder ID: ${code}\nඑක් එක් file එකේ settings:\n${summaries.join('\n')}\nමුළු මුදල: ${money(total)}\n\nසෑම file එකකම settings පරීක්ෂා කරන්න. 1 - Confirm, 2 - වෙනස් කරන්න, 3 - file එකක් එක් කරන්න, 4 - Cancel, 5 - Shop එකට කතා කරන්න.`
       : `PRINT ORDER SUMMARY\nOrder ID: ${code}\nSettings for each file:\n${summaries.join('\n')}\nTotal: ${money(total)}\n\nPlease review every file setting. Reply 1 to confirm, 2 to change settings, 3 to add a file, 4 to cancel, or 5 for the shop owner.`
     const photoSummary = photoGroups.length ? `Photo output plan:\n${photoGroups.map(group => `${group.photoCount} photo(s) at ${group.photosPerSheet} per A4 side = ${group.printSides} printed side(s) per copy; ${group.paperSheetsPerCopy} physical A4 sheet(s) per copy${group.copies > 1 ? ` x ${group.copies} copies = ${group.totalPaperSheets} sheets` : ''} (${group.sides === 'duplex' ? 'duplex' : 'single-side'}).`).join('\n')}\nTotal photo A4 sheets: ${photoGroups.reduce((sum, group) => sum + group.totalPaperSheets, 0)}` : ''
-    await this.reply(number, customerId, photoSummary ? `${summary}\n\n${photoSummary}` : summary)
+    const caption=sinhala?`ඔබගේ order bill එක මෙන්න. විස්තර පරීක්ෂා කර පහළ confirmation එක තෝරන්න.`:`Your ${code} print order bill is attached. Please review it and choose Confirm below.`
+    if(this.sendInvoice){
+      try{await this.sendInvoice(number,customerId,{orderCode:code,customerName:this.db.customerName(number),totalCents:total,items:entries.map((entry,index)=>{const file=files.find(candidate=>candidate.id===entry.fileId)!;return{name:file.display_name,detail:summaries[index]?.split('\n').slice(1).join(' ').trim()||summaries[index]}}),note:photoSummary,caption})}
+      catch{await this.reply(number,customerId,photoSummary?`${summary}\n\n${photoSummary}`:summary)}
+    }else await this.reply(number,customerId,photoSummary?`${summary}\n\n${photoSummary}`:summary)
     await this.ask(number, customerId, 'confirm', raw.page_count, this.db.getSettings().max_copies, draft)
   }
 
@@ -850,7 +856,11 @@ export class ChatbotService {
     const summary = sinhala
       ? `Shop එක ඔබගේ print settings වෙනස් කළා. එක් එක් PDF එකේ අලුත් settings බලලා තහවුරු කරන්න.\n\nමුද්‍රණ ඇණවුමේ සාරාංශය\nOrder ID: ${code}\n${lines.join('\n')}\nමුළු මුදල: ${money(raw.total_cents)}\n\n1 - Confirm, 2 - Settings නැවත වෙනස් කරන්න, 4 - Cancel.`
       : `The shop updated your print settings. Review the settings for every PDF and confirm again.\n\nPRINT ORDER SUMMARY\nOrder ID: ${code}\n${lines.join('\n')}\nTotal: ${money(raw.total_cents)}\n\nReply 1 to confirm, 2 to change settings, or 4 to cancel.`
-    await this.reply(raw.customer_number, customer.id, summary)
+    const caption=sinhala?`Order ${code} bill එක යාවත්කාලීන කළා. විස්තර පරීක්ෂා කර පහළින් නැවත confirm කරන්න.`:`The bill for ${code} has been updated. Review it and confirm again below.`
+    if(this.sendInvoice){
+      try{await this.sendInvoice(raw.customer_number,customer.id,{orderCode:code,customerName:this.db.customerName(raw.customer_number),totalCents:raw.total_cents,items:files.map((file,index)=>({name:file.display_name,detail:lines[index]?.split(': ').slice(1).join(': ')??''})),note:'',caption})}
+      catch{await this.reply(raw.customer_number,customer.id,summary)}
+    }else await this.reply(raw.customer_number,customer.id,summary)
     await this.ask(raw.customer_number, customer.id, 'confirm', raw.page_count, this.db.getSettings().max_copies, chosenDraft)
   }
 

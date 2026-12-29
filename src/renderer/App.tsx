@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ReactNode } from 'react'
-import { AppearancePanel, ShopLogo } from './appearance'
+import { AppearancePanel, ShopLogo, useCurrentAppearance } from './appearance'
 import { ShortcutSettings, useShortcutPreferences } from './shortcuts'
 import { formatShortcut, matchShortcut } from './shortcuts-model'
 import { decodeQrPixels } from './qr-reader'
@@ -28,6 +28,7 @@ const stages=[
 const inStage=(order:OrderRecord,id:string)=>id==='all'||!!stages.find(stage=>stage.id===id)?.statuses.includes(order.status)
 
 export default function App(){
+  const appearance=useCurrentAppearance()
   const [page,setPage]=useState<Page>('dashboard');const [dash,setDash]=useState<DashboardData|null>(null);const [orders,setOrders]=useState<OrderRecord[]>([]);const [settings,setSettings]=useState<AppSettings>(emptySettings);const [prices,setPrices]=useState<PriceTable|null>(null);const [printers,setPrinters]=useState<PrinterRecord[]>([]);const [chats,setChats]=useState<ConversationRecord[]>([]);const [wa,setWa]=useState<{state:ConnectionState;qrDataUrl:string|null;number:string|null;message:string|null}>({state:'disconnected',qrDataUrl:null,number:null,message:null});const [security,setSecurity]=useState<{configured:boolean;unlocked:boolean}|null>(null);const [busy,setBusy]=useState(false);const [toast,setToast]=useState<{text:string;error?:boolean}|null>(null);const [loaded,setLoaded]=useState(false);const [loadFailed,setLoadFailed]=useState(false);const [stage,setStage]=useState('all');const [palette,setPalette]=useState(false);const [addCustomerOpen,setAddCustomerOpen]=useState(false);
   const {enabled:shortcutsEnabled,bindings:shortcutBindings,setEnabled:setShortcutsEnabled,setBindings:setShortcutBindings}=useShortcutPreferences()
   const [search,setSearch]=useState('');const [lookupValue,setLookupValue]=useState('');const [scanningQr,setScanningQr]=useState(false);const [jobOrder,setJobOrder]=useState<OrderRecord|null>(null);const [selectedCustomer,setSelectedCustomer]=useState('');const [messages,setMessages]=useState<Array<{direction:'in'|'out';body:string;at:string}>>([]);const [reply,setReply]=useState('');const [preview,setPreview]=useState<{mime:string;data:string;name:string}|null>(null);const [previewPage,setPreviewPage]=useState(1);const [previewTotal,setPreviewTotal]=useState(0);const [editingOrder,setEditingOrder]=useState<OrderRecord|null>(null)
@@ -59,6 +60,7 @@ export default function App(){
   },[])
   useEffect(()=>{if(!security?.unlocked){lookupVersion.current++;setPendingLookup(null);setJobOrder(null)}},[security?.unlocked])
   useEffect(()=>{void window.printflow.securityStatus().then(setSecurity);const stop=window.printflow.onWhatsAppStatus(setWa);return stop},[])
+  useEffect(()=>{if(!security?.unlocked)return;void window.printflow.setShopLogo(appearance.logo).catch(()=>{})},[security?.unlocked,appearance.logo])
   useEffect(()=>{
     if(!security?.unlocked||!shortcutsEnabled)return
     const onKey=(event:KeyboardEvent)=>{

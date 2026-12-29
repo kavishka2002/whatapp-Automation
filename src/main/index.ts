@@ -17,6 +17,8 @@ import { writeOrdersReport } from '../services/reports/reports'
 import { SimulationService } from '../services/orders/simulation'
 import { parsePageRanges } from '../services/pricing/pricing'
 import { selectedPageIndexes } from '../services/orders/photo-plan'
+import { createInvoiceJpeg } from '../services/orders/invoice-image'
+import { money } from '../services/pricing/pricing'
 import type { AppSettings, FilePrintSettings, OrderStatus } from '../types/models'
 
 const hasSingleInstanceLock=app.requestSingleInstanceLock()
@@ -26,11 +28,12 @@ app.on('second-instance',()=>{if(mainWindow){if(mainWindow.isMinimized())mainWin
 const userData=app.getPath('userData');const db=new PrintFlowDatabase(path.join(userData,'printfLow.sqlite3'))
 const documentsRoot=path.join(userData,'documents');const docs=new DocumentService(documentsRoot,()=>db.getSettings().max_file_mb*1024*1024)
 let whatsapp:WhatsAppService
+let shopInvoiceLogo=''
 const printing=new PrintingService(db,docs,process.resourcesPath,app.getAppPath())
 const orderService=new OrderService(db)
 const pickupTicketRoot=path.join(userData,'pickup-tickets');const pickupTickets=new PickupTicketService(db,pickupTicketRoot)
 const simulation=new SimulationService(path.join(userData,'simulation'))
-const bot=new ChatbotService(db,docs,async(n,b)=>whatsapp.send(n,b),async(code)=>{await printing.printOrder(code)},async(n,id)=>whatsapp.deleteSentMessage(n,id),async(n,q,o)=>whatsapp.sendPoll(n,q,o),async(code)=>{await deliverOrderQr(code)})
+const bot=new ChatbotService(db,docs,async(n,b)=>whatsapp.send(n,b),async(code)=>{await printing.printOrder(code)},async(n,id)=>whatsapp.deleteSentMessage(n,id),async(n,q,o)=>whatsapp.sendPoll(n,q,o),async(code)=>{await deliverOrderQr(code)},async(n,customerId,invoice)=>{const jpg=await createInvoiceJpeg({...invoice,shopName:db.getSettings().shop_name,total:money(invoice.totalCents),logoDataUrl:shopInvoiceLogo});await whatsapp.sendJpeg(n,invoice.orderCode,jpg,invoice.caption);db.addMessage(customerId,'out',invoice.caption)})
 whatsapp=new WhatsAppService(path.join(userData,'whatsapp-auth'),db,bot,process.resourcesPath,pickupTicketRoot)
 db.recoverInterruptedJobs()
 
@@ -89,6 +92,7 @@ function setupIpc(){
   register('orders:save-file-pdf',filePreviewSchema,async({orderId,fileId,settings,fileIds})=>{const file=safeOrderFile(orderId,fileId);const result=await dialog.showSaveDialog(mainWindow!,{title:'Save configured print PDF',defaultPath:path.join(app.getPath('documents'),`${path.parse(file.display_name).name}-printflow.pdf`),filters:[{name:'PDF document',extensions:['pdf']}]});if(result.canceled||!result.filePath)return null;if(settings.layoutMode==='photo_grid'&&fileIds?.length){const group=[...new Set([fileId,...fileIds])].map(id=>safeOrderFile(orderId,id)).filter(candidate=>candidate.mime.startsWith('image/')&&selectedPageIndexes(settings,1).length>0);if(!group.length)throw new Error('No image files were selected for the photo sheet.');await docs.compose(group,'all',result.filePath,settings.paperSize,settings.orientation,settings.scale,'photo_grid',settings.pagesPerSheet,settings)}else await renderFile(file,settings,result.filePath);return{path:result.filePath}})
   register('printers:list',noArgs,async()=>{try{return(await printing.refreshPrinters()).map(p=>({name:p.name,status:p.status,isDefault:p.isDefault,driver:p.driver,paperSizes:p.paperSizes,customPaperSizes:p.customPaperSizes,paperSources:p.paperSources,resolutions:p.resolutions,supportsColour:p.supportsColour,supportsDuplex:p.supportsDuplex}))}catch(error){return db.listPrinters().map(p=>{let capabilities:any={};try{capabilities=JSON.parse(p.capabilities_json)}catch{}return{name:p.name,status:p.status,isDefault:!!p.is_default,driver:p.driver,paperSizes:capabilities.paperSizes??[],customPaperSizes:capabilities.customPaperSizes??[],paperSources:capabilities.paperSources??[],resolutions:capabilities.resolutions??[],supportsColour:capabilities.supportsColour??null,supportsDuplex:capabilities.supportsDuplex??null}})}})
   register('settings:get',noArgs,()=>db.getSettings());register('settings:update',settingsSchema,(values:Partial<AppSettings>)=>{db.updateSettings(values);return db.getSettings()})
+  register('appearance:invoice-logo',z.string().max(1_500_000).refine(value=>value===''||/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(value)),logo=>{shopInvoiceLogo=logo;return true})
   register('pricing:get',noArgs,()=>db.getPricing());register('pricing:update',priceSchema,values=>db.updatePricing(values))
   register('whatsapp:status',noArgs,()=>whatsapp.status());register('whatsapp:connect',noArgs,()=>whatsapp.reconnect());register('whatsapp:logout',noArgs,()=>whatsapp.logout())
   register('whatsapp:test-message',z.string().regex(/^\+?[1-9]\d{7,14}$/),number=>whatsapp.sendTest(number))
