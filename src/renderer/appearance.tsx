@@ -28,7 +28,6 @@ function useAppearance() {
   if(!value)throw new Error('AppearanceProvider is missing')
   return value
 }
-export function useCurrentAppearance(){return useAppearance().current}
 export function ShopLogo({shopName='Bookshop',className=''}:{shopName?:string;className?:string}) {
   const {current}=useAppearance()
   return <div className={`shop-logo logo-${current.logoShape} ${className}`}>{current.logo?<img src={current.logo} alt={`${shopName} logo`} style={{objectFit:current.logoFit}}/>:<BookOpen size={23} aria-hidden="true"/>}</div>
