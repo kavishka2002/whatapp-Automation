@@ -8,6 +8,27 @@ let root='';let database:PrintFlowDatabase|null=null
 afterEach(()=>{database?.close();database=null;if(root)fs.rmSync(root,{recursive:true,force:true});root=''})
 
 describe('local database',()=>{
+  it('counts daily income by payment verification in Sri Lanka time, independently of order creation',()=>{
+    root=fs.mkdtempSync(path.join(os.tmpdir(),'printflow-income-'));database=new PrintFlowDatabase(path.join(root,'shop.sqlite3'))
+    const customer=database.ensureCustomer('94770000999','Income test')
+    const create=(id:string,total:number)=>{
+      const order=database!.createOrder(customer,{id,name:`${id}.pdf`,path:path.join(root,`${id}.pdf`),mime:'application/pdf',bytes:100,pages:1})
+      database!.updateOrder(order,{status:'Awaiting Payment',total_cents:total})
+      return order
+    }
+    const olderOrder=create('older-order',6000)
+    database.db.prepare("UPDATE orders SET created_at=datetime('now','-3 days') WHERE id=?").run(olderOrder)
+    database.verifyPayment(olderOrder,'cash','Received today')
+    const priorPayment=create('prior-payment',3000)
+    database.verifyPayment(priorPayment,'bank_transfer','Received before today')
+    database.db.prepare("UPDATE payments SET verified_at=datetime(date('now','+5 hours','+30 minutes'),'-5 hours','-30 minutes','-1 second') WHERE order_id=?").run(priorPayment)
+    const unpaid=create('unpaid',9000)
+    database.db.prepare("INSERT INTO payments(order_id,method,amount_cents,status) VALUES(?,'bank_transfer',9000,'pending')").run(unpaid)
+    const dashboard=database.dashboard('disconnected',false)
+    expect(dashboard.todayIncomeCents).toBe(6000)
+    expect(dashboard.totalIncomeCents).toBe(9000)
+    expect(()=>database!.verifyPayment(olderOrder,'cash','Duplicate')).toThrow()
+  })
   it('persists a customer session and deduplicates WhatsApp message ids',()=>{
     root=fs.mkdtempSync(path.join(os.tmpdir(),'printfLow-test-'));database=new PrintFlowDatabase(path.join(root,'shop.sqlite3'))
     const customer=database.ensureCustomer('94770000000','Customer One')
