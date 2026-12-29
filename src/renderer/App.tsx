@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ReactNode } from 'react'
 import { AppearancePanel, ShopLogo } from './appearance'
+import { ShortcutSettings, useShortcutPreferences } from './shortcuts'
+import { formatShortcut, matchShortcut } from './shortcuts-model'
 import { decodeQrPixels } from './qr-reader'
 import { Activity, Palette, ArrowUpRight, Eye, EyeOff, TrendingUp, AlertTriangle, ArrowDownToLine, BadgeCheck, Banknote, BookOpen, Bot, Camera, Check, CheckCircle2, CircleHelp, Clock3, Download, FileImage, FileText, Home, Languages, Link2, LoaderCircle, LockKeyhole, MessageCircle, MoreHorizontal, Pause, Play, Plus, Printer, QrCode, RefreshCw, Search, Send, Settings2, ShieldAlert, ShieldCheck, Smartphone, Sparkles, Square, Trash2, Users, Wallet, X, Zap } from 'lucide-react'
 import { Button, Badge, Card, Field, Loading, PromptDialog, useDialog } from '../components/ui'
@@ -26,21 +28,72 @@ const stages=[
 const inStage=(order:OrderRecord,id:string)=>id==='all'||!!stages.find(stage=>stage.id===id)?.statuses.includes(order.status)
 
 export default function App(){
-  const [page,setPage]=useState<Page>('dashboard');const [dash,setDash]=useState<DashboardData|null>(null);const [orders,setOrders]=useState<OrderRecord[]>([]);const [settings,setSettings]=useState<AppSettings>(emptySettings);const [prices,setPrices]=useState<PriceTable|null>(null);const [printers,setPrinters]=useState<PrinterRecord[]>([]);const [chats,setChats]=useState<ConversationRecord[]>([]);const [wa,setWa]=useState<{state:ConnectionState;qrDataUrl:string|null;number:string|null;message:string|null}>({state:'disconnected',qrDataUrl:null,number:null,message:null});const [security,setSecurity]=useState<{configured:boolean;unlocked:boolean}|null>(null);const [busy,setBusy]=useState(false);const [toast,setToast]=useState<{text:string;error?:boolean}|null>(null);const [loaded,setLoaded]=useState(false);const [loadFailed,setLoadFailed]=useState(false);const [stage,setStage]=useState('all');const [palette,setPalette]=useState(false);const [addCustomerOpen,setAddCustomerOpen]=useState(false);const [shortcutsEnabled,setShortcutsEnabled]=useState(()=>localStorage.getItem('printflow-shortcuts-enabled')!=='false');
+  const [page,setPage]=useState<Page>('dashboard');const [dash,setDash]=useState<DashboardData|null>(null);const [orders,setOrders]=useState<OrderRecord[]>([]);const [settings,setSettings]=useState<AppSettings>(emptySettings);const [prices,setPrices]=useState<PriceTable|null>(null);const [printers,setPrinters]=useState<PrinterRecord[]>([]);const [chats,setChats]=useState<ConversationRecord[]>([]);const [wa,setWa]=useState<{state:ConnectionState;qrDataUrl:string|null;number:string|null;message:string|null}>({state:'disconnected',qrDataUrl:null,number:null,message:null});const [security,setSecurity]=useState<{configured:boolean;unlocked:boolean}|null>(null);const [busy,setBusy]=useState(false);const [toast,setToast]=useState<{text:string;error?:boolean}|null>(null);const [loaded,setLoaded]=useState(false);const [loadFailed,setLoadFailed]=useState(false);const [stage,setStage]=useState('all');const [palette,setPalette]=useState(false);const [addCustomerOpen,setAddCustomerOpen]=useState(false);
+  const {enabled:shortcutsEnabled,bindings:shortcutBindings,setEnabled:setShortcutsEnabled,setBindings:setShortcutBindings}=useShortcutPreferences()
   const [search,setSearch]=useState('');const [lookupValue,setLookupValue]=useState('');const [scanningQr,setScanningQr]=useState(false);const [jobOrder,setJobOrder]=useState<OrderRecord|null>(null);const [selectedCustomer,setSelectedCustomer]=useState('');const [messages,setMessages]=useState<Array<{direction:'in'|'out';body:string;at:string}>>([]);const [reply,setReply]=useState('');const [preview,setPreview]=useState<{mime:string;data:string;name:string}|null>(null);const [previewPage,setPreviewPage]=useState(1);const [previewTotal,setPreviewTotal]=useState(0);const [editingOrder,setEditingOrder]=useState<OrderRecord|null>(null)
-  const refresh=useCallback(async()=>{const results=await Promise.allSettled([window.printflow.dashboard(),window.printflow.orders(),window.printflow.settings(),window.printflow.pricing(),window.printflow.printers(),window.printflow.conversations(),window.printflow.whatsappStatus()]);if(results[0].status==='fulfilled')setDash(results[0].value);if(results[1].status==='fulfilled')setOrders(results[1].value);if(results[2].status==='fulfilled')setSettings(results[2].value);if(results[3].status==='fulfilled')setPrices(results[3].value);if(results[4].status==='fulfilled')setPrinters(results[4].value);if(results[5].status==='fulfilled')setChats(results[5].value);if(results[6].status==='fulfilled')setWa(results[6].value);setLoadFailed(results.some(r=>r.status==='rejected'));setLoaded(true)},[])
+  const refreshInFlight=useRef<Promise<void>|null>(null)
+  const printerRefreshInFlight=useRef<Promise<void>|null>(null)
+  const failedResources=useRef(new Set<string>())
+  const lookupVersion=useRef(0)
+  const activeActions=useRef(0)
+  const [pendingLookup,setPendingLookup]=useState<string|null>(null)
+  const refresh=useCallback(()=>{
+    if(refreshInFlight.current)return refreshInFlight.current
+    const load=async(name:string,request:()=>Promise<any>,commit:(value:any)=>void)=>{
+      try{const value=await request();commit(value);failedResources.current.delete(name)}
+      catch{failedResources.current.add(name)}
+      finally{setLoadFailed(failedResources.current.size>0)}
+    }
+    const core=[load('dashboard',()=>window.printflow.dashboard(),setDash),load('orders',()=>window.printflow.orders(),setOrders),load('settings',()=>window.printflow.settings(),setSettings)]
+    void Promise.all(core).then(()=>setLoaded(true))
+    const background=[load('pricing',()=>window.printflow.pricing(),setPrices),load('conversations',()=>window.printflow.conversations(),setChats),load('whatsapp',()=>window.printflow.whatsappStatus(),setWa)]
+    if(!printerRefreshInFlight.current){
+      const devices=load('printers',()=>window.printflow.printers(),setPrinters)
+      printerRefreshInFlight.current=devices
+      void devices.finally(()=>{if(printerRefreshInFlight.current===devices)printerRefreshInFlight.current=null})
+    }
+    const pending=Promise.all([...core,...background]).then(()=>{})
+    refreshInFlight.current=pending
+    void pending.finally(()=>{if(refreshInFlight.current===pending)refreshInFlight.current=null})
+    return pending
+  },[])
+  useEffect(()=>{if(!security?.unlocked){lookupVersion.current++;setPendingLookup(null);setJobOrder(null)}},[security?.unlocked])
   useEffect(()=>{void window.printflow.securityStatus().then(setSecurity);const stop=window.printflow.onWhatsAppStatus(setWa);return stop},[])
-  useEffect(()=>{if(!security?.unlocked||!shortcutsEnabled)return;const onKey=(event:KeyboardEvent)=>{if(!(event.ctrlKey||event.metaKey))return;const target=event.target as HTMLElement|null;if(target?.isContentEditable||target?.closest('input,textarea,select,[role="dialog"]'))return;const key=event.key.toLowerCase();if(key==='k'&&!event.shiftKey&&!event.altKey){event.preventDefault();setPalette(true);return}if(event.altKey){const actions:Record<string,()=>void>={n:()=>{setPage('customers');setAddCustomerOpen(true)},w:()=>setPage('whatsapp'),d:()=>setPage('simulation'),h:()=>setPage('help'),r:()=>void refresh(),q:()=>setScanningQr(true),f:()=>document.querySelector<HTMLInputElement>('.order-lookup input')?.focus()};if(actions[key]){event.preventDefault();actions[key]()}return}if(event.shiftKey)return;if(event.code==='Comma'){event.preventDefault();setPage('settings');return}const pages:Record<string,Page>={'1':'dashboard','2':'orders','3':'conversations','4':'queue','5':'customers','6':'printers','7':'pricing','8':'payments','9':'reports'};if(pages[event.key]){event.preventDefault();setPage(pages[event.key])}};window.addEventListener('keydown',onKey);return()=>window.removeEventListener('keydown',onKey)},[security?.unlocked,shortcutsEnabled,refresh]);
+  useEffect(()=>{
+    if(!security?.unlocked||!shortcutsEnabled)return
+    const onKey=(event:KeyboardEvent)=>{
+      const target=event.target as HTMLElement|null
+      if(target?.isContentEditable||target?.closest('input,textarea,select,[role="dialog"]')||document.querySelector('[aria-modal="true"]'))return
+      const shortcut=matchShortcut(event,shortcutBindings)
+      if(!shortcut)return
+      event.preventDefault()
+      if(shortcut==='search')setPalette(true)
+      else if(shortcut==='addCustomer'){setPage('customers');setAddCustomerOpen(true)}
+      else if(shortcut==='lookup')document.querySelector<HTMLInputElement>('.order-lookup input')?.focus()
+      else if(shortcut==='scan')setScanningQr(true)
+      else if(shortcut==='refresh')void refresh()
+      else setPage(shortcut)
+    }
+    window.addEventListener('keydown',onKey)
+    return()=>window.removeEventListener('keydown',onKey)
+  },[security?.unlocked,shortcutsEnabled,shortcutBindings,refresh])
   useEffect(()=>{if(!security?.unlocked)return;void refresh();const interval=setInterval(()=>void refresh(),12000);return()=>clearInterval(interval)},[refresh,security?.unlocked])
   useEffect(()=>{if(!toast)return;const t=setTimeout(()=>setToast(null),toast.error?9000:4200);return()=>clearTimeout(t)},[toast])
   const selectedUpdatedAt=chats.find(c=>c.customerNumber===selectedCustomer)?.updatedAt
   useEffect(()=>{if(!selectedCustomer){setMessages([]);return}let stale=false;void window.printflow.conversationMessages(selectedCustomer).then(next=>{if(!stale)setMessages(next)});return()=>{stale=true}},[selectedCustomer,selectedUpdatedAt])
-  const action=async(fn:()=>Promise<unknown>,success?:string)=>{setBusy(true);try{const res=await fn();if(success)setToast({text:success});else if(res&&typeof res==='object'&&'message'in res)setToast({text:String((res as any).message)});await refresh();return res}catch(e){setToast({text:(e as Error).message||'Something went wrong',error:true});return null}finally{setBusy(false)}}
+  const action=async(fn:()=>Promise<unknown>,success?:string)=>{activeActions.current++;setBusy(true);try{const res=await fn();if(success)setToast({text:success});else if(res&&typeof res==='object'&&'message'in res)setToast({text:String((res as any).message)});void refresh();return res}catch(e){setToast({text:(e as Error).message||'Something went wrong',error:true});return null}finally{activeActions.current--;setBusy(activeActions.current>0)}}
   const navByGroup=useMemo(()=>['WORKSPACE','MANAGE','SYSTEM'].map(g=>({group:g,items:nav.filter(n=>n.group===g)})),[])
   const active=nav.find(n=>n.id===page)!
   const filteredOrders=orders.filter(o=>`${o.id} ${o.customerName} ${o.customerNumber} ${o.fileName}`.toLowerCase().includes(search.toLowerCase()))
   const openPreview=async(order:OrderRecord)=>{const data=await action(()=>window.printflow.previewOrder(order.id));if(data){setPreviewPage(1);setPreviewTotal(0);setPreview(data as any)}}
-  const lookupJob=async(input=lookupValue)=>{if(!input.trim())return;setLookupValue(input);const result=await action(()=>window.printflow.lookupOrder(input));if(result){setJobOrder(result as OrderRecord);setStage('all');setPage('orders')}}
+  const lookupJob=async(input=lookupValue)=>{
+    const code=input.trim();if(!code)return
+    const version=++lookupVersion.current
+    setLookupValue(code);setJobOrder(null);setPendingLookup(code)
+    try{const order=await window.printflow.lookupOrder(code);if(lookupVersion.current===version)setJobOrder(order)}
+    catch(reason){if(lookupVersion.current===version)setToast({text:(reason as Error).message||'Could not open this print job.',error:true})}
+    finally{if(lookupVersion.current===version)setPendingLookup(null)}
+  }
   const print=async(order:OrderRecord,reprint=false)=>{if(reprint&&!window.confirm(`Send ${order.id} to the printer again? Check that its previous copies are not already printed.`))return;await action(()=>reprint?window.printflow.reprintOrder(order.id):window.printflow.printOrder(order.id))}
   const deleteFile=async(order:OrderRecord)=>{if(!order.fileId||!window.confirm(`Permanently delete ${order.fileName} from this computer?`))return;await action(()=>window.printflow.deleteFile(order.fileId!),`Deleted ${order.fileName}.`)}
   const markStatus=async(order:OrderRecord,status:'Ready'|'Completed'|'Cancelled')=>{if(status==='Ready'&&!window.confirm(`Confirm that ${order.id} has physically printed and is ready for collection?`))return;await action(()=>window.printflow.setOrderStatus(order.id,status))}
@@ -50,7 +103,7 @@ export default function App(){
   if(!security.unlocked)return <LockScreen configured={security.configured} onSuccess={async pin=>{if(security.configured)await window.printflow.unlock(pin);else await window.printflow.setupPin(pin);const next=await window.printflow.securityStatus();setSecurity(next);await refresh()}}/> 
   return <div className="app-shell">{busy&&<div className="busy-bar" role="progressbar" aria-label="Working"/>}<a className="skip-link" href="#main-content">Skip to content</a>
     <aside className="sidebar"><div className="brand"><div className="brand-mark"><FileText size={20}/></div><div><strong>PrintFlow <span>LK</span></strong><small>Send. Confirm. Print.</small></div></div><div className="shop-chip"><ShopLogo shopName={settings.shop_name} className="sidebar-shop-logo"/><div><strong>{settings.shop_name}</strong><small>Local shop workspace</small></div></div><nav aria-label="Main">{navByGroup.map(({group,items})=><div className="nav-group" key={group}><div className="nav-heading">{group}</div>{items.map(item=>{const Icon=item.icon;return <button key={item.id} onClick={()=>setPage(item.id)} title={item.label} aria-label={item.label} aria-current={page===item.id?'page':undefined} className={`nav-item ${page===item.id?'active':''}`}><Icon size={17}/><span>{item.label}</span>{item.id==='queue'&&dash?.pendingOrders? <b className="nav-count">{dash.pendingOrders}</b>:null}</button>})}</div>)}</nav><div className="sidebar-bottom"><div className="connection-line"><span className={`status-dot ${wa.state==='connected'?'online':''}`}></span><div><strong>WhatsApp</strong><small>{wa.state==='connected'?'Connected':wa.state==='qr'?'Waiting for QR scan':'Not connected'}</small></div><button className="icon-button" title="WhatsApp setup" aria-label="WhatsApp setup" onClick={()=>setPage('whatsapp')}><Link2 size={15}/></button></div><div className="sidebar-version">PrintFlow LK · Local edition</div></div></aside>
-    <main className="main-area" id="main-content"><header className="topbar"><div><div className="eyebrow">PRINTFLOW LK / {active.group}</div><h1>{pageTitle}</h1></div><div className="top-actions"><button type="button" className="palette-trigger" title="Quick search (Ctrl+K)" aria-label="Quick search" onClick={()=>setPalette(true)}><Zap size={15}/><kbd>Ctrl K</kbd></button><form className="order-lookup" onSubmit={event=>{event.preventDefault();void lookupJob()}}><Search size={15}/><input aria-label="Order number" placeholder="Order no. · PF-0001" value={lookupValue} onChange={event=>setLookupValue(event.target.value)}/><button type="submit" title="Open order">Open</button></form><Button className="topbar-scan" title="Scan order QR" aria-label="Scan order QR" onClick={()=>setScanningQr(true)}><QrCode size={16}/><span>Scan QR</span></Button><div className={`top-status ${wa.state==='connected'?'good':''}`} title="WhatsApp connection"><span className={`status-dot ${wa.state==='connected'?'online':''}`}></span>{wa.state==='connected'?`Connected · ${wa.number??'WhatsApp'}`:'WhatsApp offline'}</div><button className="icon-button" title="Refresh data" aria-label="Refresh data" onClick={()=>void refresh()}><RefreshCw size={16}/></button><button className="icon-button" title="Lock application" aria-label="Lock application" onClick={()=>void window.printflow.lock().then(()=>setSecurity({configured:true,unlocked:false}))}><LockKeyhole size={15}/></button></div></header><div className="content-area">
+    <main className="main-area" id="main-content"><header className="topbar"><div><div className="eyebrow">PRINTFLOW LK / {active.group}</div><h1>{pageTitle}</h1></div><div className="top-actions"><button type="button" className="palette-trigger" title={shortcutsEnabled&&shortcutBindings.search?`Quick search (${formatShortcut(shortcutBindings.search)})`:'Quick search'} aria-label="Quick search" onClick={()=>setPalette(true)}><Zap size={15}/><kbd>{shortcutsEnabled&&shortcutBindings.search?formatShortcut(shortcutBindings.search):'Search'}</kbd></button><form className="order-lookup" onSubmit={event=>{event.preventDefault();void lookupJob()}}><Search size={15}/><input aria-label="Order number" placeholder="Order no. · PF-0001" value={lookupValue} onChange={event=>setLookupValue(event.target.value)}/><button type="submit" title="Open order">Open</button></form><Button className="topbar-scan" title="Scan order QR" aria-label="Scan order QR" onClick={()=>setScanningQr(true)}><QrCode size={16}/><span>Scan QR</span></Button><div className={`top-status ${wa.state==='connected'?'good':''}`} title="WhatsApp connection"><span className={`status-dot ${wa.state==='connected'?'online':''}`}></span>{wa.state==='connected'?`Connected · ${wa.number??'WhatsApp'}`:'WhatsApp offline'}</div><button className="icon-button" title="Refresh data" aria-label="Refresh data" onClick={()=>void refresh()}><RefreshCw size={16}/></button><button className="icon-button" title="Lock application" aria-label="Lock application" onClick={()=>void window.printflow.lock().then(()=>setSecurity({configured:true,unlocked:false}))}><LockKeyhole size={15}/></button></div></header><div className="content-area">
       {loadFailed&&<div className="load-error" role="alert"><AlertTriangle size={16}/><span>Some shop data could not be loaded. What you see may be incomplete.</span><Button size="sm" variant="secondary" onClick={()=>void refresh()}>Try again</Button></div>}
       {!loaded&&<Loading label="Loading shop data…"/>}
       {loaded&&<div className="page-view" key={page}>
@@ -66,13 +119,14 @@ export default function App(){
       {page==='reports'&&<ReportsPage dash={dash} orders={orders} action={action}/>}
       {page==='simulation'&&<SimulationPage action={action}/>}
       {page==='appearance'&&<AppearancePanel shopName={settings.shop_name}/>}
-      {page==='settings'&&<><ShortcutSettings enabled={shortcutsEnabled} setEnabled={setShortcutsEnabled}/><SettingsPage settings={settings} action={action}/></>}
+      {page==='settings'&&<><ShortcutSettings enabled={shortcutsEnabled} setEnabled={setShortcutsEnabled} bindings={shortcutBindings} setBindings={setShortcutBindings}/><SettingsPage settings={settings} action={action}/></>}
       {page==='help'&&<HelpPage/>}
       </div>}
     </div></main>
     {toast&&<div className={`toast ${toast.error?'error':''}`} role={toast.error?'alert':'status'}>{toast.error?<AlertTriangle size={18}/>:<CheckCircle2 size={18}/>}<span>{toast.text}</span><button title="Dismiss" aria-label="Dismiss message" onClick={()=>setToast(null)}><X size={15}/></button></div>}
     {preview&&<PreviewDialog preview={preview} onClose={()=>setPreview(null)} page={previewPage} setPage={setPreviewPage} total={previewTotal} setTotal={setPreviewTotal}/>}
     {editingOrder&&<OrderSettingsDialog order={editingOrder} printers={printers} defaultPrinter={settings.default_printer} printingPaused={settings.pause_all_printing} action={action} onClose={()=>setEditingOrder(null)} onPrint={()=>{const selectedOrder=editingOrder;setEditingOrder(null);void print(selectedOrder)}} onSave={async(values:Parameters<Window['printflow']['updateOrderSettings']>[1])=>{const result=await action(()=>window.printflow.updateOrderSettings(editingOrder.id,values));if(result)setEditingOrder(null)}}/>}
+    {pendingLookup&&<LookupPending code={pendingLookup} onClose={()=>{lookupVersion.current++;setPendingLookup(null)}}/>}
     {jobOrder&&<JobDialog order={jobOrder} statusPill={statusPill} onClose={()=>setJobOrder(null)} onEdit={()=>{setEditingOrder(jobOrder);setJobOrder(null)}} onPreview={()=>void openPreview(jobOrder)} onOrders={()=>{setStage('all');setSearch(jobOrder.id);setPage('orders');setJobOrder(null)}} onPrint={()=>void print(jobOrder)} onSendQr={()=>void action(()=>window.printflow.sendPickupTicket(jobOrder.id))}/>}
     {palette&&<CommandPalette orders={orders} onClose={()=>setPalette(false)} onPage={id=>setPage(id)} onScan={()=>setScanningQr(true)} onRefresh={()=>void refresh()} onOrder={id=>void lookupJob(id)}/>}
     {scanningQr&&<QrCameraDialog onClose={()=>setScanningQr(false)} onCode={code=>{setScanningQr(false);void lookupJob(code)}}/>}
@@ -115,7 +169,6 @@ function QrCameraDialog({onClose,onCode}:{onClose:()=>void;onCode:(code:string)=
     let active=true
     let stream:MediaStream|undefined
     let scanTimer:number|undefined
-    let foundTimer:number|undefined
     setError('');setPhase('starting');setStatus('Starting camera…')
     const element=video.current
     if(!element)return
@@ -133,19 +186,19 @@ function QrCameraDialog({onClose,onCode}:{onClose:()=>void;onCode:(code:string)=
           context.drawImage(element,0,0,width,height)
           const image=context.getImageData(0,0,width,height)
           const code=decodeQrPixels(image.data,width,height)
-          if(code){active=false;setPhase('found');setStatus('QR found. Opening the job…');foundTimer=window.setTimeout(()=>onCodeRef.current(code),450);return}
+          if(code){active=false;setPhase('found');setStatus('QR found. Opening the job…');stream?.getTracks().forEach(track=>track.stop());onCodeRef.current(code);return}
         }catch{
           setPhase('failed')
           setError('Could not read a camera frame. Close and reopen the scanner, or choose Scan from image.')
           return
         }
       }
-      scanTimer=window.setTimeout(scanFrame,220)
+      scanTimer=window.setTimeout(scanFrame,120)
     }
     const start=async()=>{
       try{
         if(!navigator.mediaDevices?.getUserMedia)throw new Error('Camera access is unavailable in this app session. Close and reopen PrintFlow LK, then try again.')
-        stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{width:{ideal:1920},height:{ideal:1080},frameRate:{ideal:30,max:30}}})
+        stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{width:{ideal:1280},height:{ideal:720},frameRate:{ideal:24,max:30}}})
         if(!active){stream.getTracks().forEach(track=>track.stop());return}
         element.srcObject=stream
         await element.play()
@@ -174,7 +227,6 @@ function QrCameraDialog({onClose,onCode}:{onClose:()=>void;onCode:(code:string)=
     return()=>{
       active=false
       if(scanTimer)window.clearTimeout(scanTimer)
-      if(foundTimer)window.clearTimeout(foundTimer)
       window.clearTimeout(qrHintTimer)
       stream?.getTracks().forEach(track=>track.stop())
       if(element.srcObject)element.srcObject=null
@@ -213,6 +265,11 @@ function QrCameraDialog({onClose,onCode}:{onClose:()=>void;onCode:(code:string)=
   }
   const problem={denied:'Camera permission needed',busy:'Camera is busy',missing:'No camera found',failed:'Camera could not start'}[phase as 'denied'|'busy'|'missing'|'failed']
   return <div className="modal-backdrop qr-modal-backdrop" onMouseDown={event=>{if(event.target===event.currentTarget)onClose()}}><section ref={dialog} tabIndex={-1} className="qr-camera-modal" role="dialog" aria-modal="true" aria-label="Scan order QR"><header className="job-modal-header"><div className="job-modal-icon"><QrCode size={22}/></div><div><small>ORDER LOOKUP · PRINTED TICKET</small><h2>Scan an order QR</h2></div><button className="icon-button" title="Close scanner (Esc)" aria-label="Close scanner" onClick={onClose}><X size={18}/></button></header><div className="qr-modal-scroll"><div className={`qr-camera-view phase-${phase}`}><video ref={video} autoPlay muted playsInline aria-label="Camera preview"/>{(phase==='scanning'||phase==='found')&&<div className="qr-scan-frame"><i/><i/><i/><i/></div>}{phase==='starting'&&<div className="qr-state"><LoaderCircle size={34} className="spin"/><strong>Starting camera…</strong><span>Allow camera access if Windows asks.</span></div>}{phase==='found'&&<div className="qr-state found"><CheckCircle2 size={44}/><strong>QR found</strong></div>}{problem&&<div className="qr-state problem" role="alert"><ShieldAlert size={34}/><strong>{problem}</strong><span>{error}</span><Button variant="secondary" size="sm" onClick={()=>setAttempt(value=>value+1)}><RefreshCw size={14}/> Try again</Button></div>}{!problem&&<span className="qr-camera-status" role="status"><span className="qr-status-dot"/>{status}</span>}</div><p className="qr-camera-help">Centre the ticket’s QR in the frame. This is not the WhatsApp Linked Device QR.</p>{imageError&&<div className="qr-camera-error" role="alert"><AlertTriangle size={16}/><span>{imageError}</span></div>}</div><footer className="qr-scan-footer"><input ref={imageInput} type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={readQrImage}/><Button variant="secondary" disabled={readingImage} onClick={()=>imageInput.current?.click()}><FileImage size={16}/>{readingImage?'Reading image…':'Scan from image'}</Button><form className="qr-manual-entry" onSubmit={event=>{event.preventDefault();if(manualCode.trim())onCode(manualCode.trim())}}><Search size={16}/><input aria-label="Order number" placeholder="Or type order number · PF-0001" value={manualCode} onChange={event=>setManualCode(event.target.value)}/><Button type="submit" disabled={!manualCode.trim()}>Open order</Button></form></footer></section></div>
+}
+
+function LookupPending({code,onClose}:{code:string;onClose:()=>void}){
+  const dialog=useDialog<HTMLElement>(onClose)
+  return <div className="modal-backdrop" onMouseDown={event=>{if(event.target===event.currentTarget)onClose()}}><section ref={dialog} tabIndex={-1} className="job-modal lookup-pending" role="dialog" aria-modal="true" aria-label="Opening print job"><header className="job-modal-header"><div className="job-modal-icon"><QrCode size={20}/></div><div><small>PRINT JOB</small><h2>{code}</h2></div><button className="icon-button" title="Cancel lookup" aria-label="Cancel lookup" onClick={onClose}><X size={16}/></button></header><Loading label="Opening your print job?"/></section></div>
 }
 
 function JobDialog({order,statusPill,onClose,onEdit,onPreview,onOrders,onPrint,onSendQr}:any){
@@ -365,7 +422,6 @@ function CommandPalette({orders,onClose,onPage,onScan,onRefresh,onOrder}:{orders
   const choose=(item?:{run:()=>void})=>{if(!item)return;onClose();item.run()}
   return <div className="modal-backdrop palette-backdrop" onMouseDown={event=>{if(event.target===event.currentTarget)onClose()}}><div ref={dialog} tabIndex={-1} className="palette" role="dialog" aria-modal="true" aria-label="Quick search"><div className="palette-input"><Search size={19}/><input autoFocus role="combobox" aria-expanded="true" aria-controls="palette-results" aria-activedescendant={results[active]?`cmd-${results[active].key}`:undefined} aria-label="Search orders, pages and actions" placeholder="Search orders, pages and actions…" value={query} onChange={event=>{setQuery(event.target.value);setIndex(0)}} onKeyDown={event=>{if(event.key==='ArrowDown'){event.preventDefault();setIndex(Math.min(results.length-1,active+1))}else if(event.key==='ArrowUp'){event.preventDefault();setIndex(Math.max(0,active-1))}else if(event.key==='Enter'){event.preventDefault();choose(results[active])}}}/><kbd>Esc</kbd></div><div className="palette-results" id="palette-results" role="listbox" ref={list}>{results.map((item,i)=>{const Icon=item.icon;return <button type="button" role="option" id={`cmd-${item.key}`} aria-selected={i===active} key={item.key} className={i===active?'active':''} onMouseEnter={()=>setIndex(i)} onClick={()=>choose(item)}><Icon size={17}/><span>{item.label}</span><small>{item.hint}</small></button>})}</div>{results.length===0&&<p className="palette-empty">Nothing matches “{query}”.</p>}</div></div>
 }
-function ShortcutSettings({enabled,setEnabled}:{enabled:boolean;setEnabled:(value:boolean)=>void}){const change=(value:boolean)=>{localStorage.setItem('printflow-shortcuts-enabled',String(value));setEnabled(value)};return <Card><div className="section-title"><div><h3>Keyboard shortcuts</h3><p>Quickly open pages and common actions. Saved on this computer.</p></div><Zap size={17} className="muted-icon"/></div><div className="toggle-list"><Toggle title="Enable keyboard shortcuts" detail="Turn this off to stop all PrintFlow keyboard shortcuts. On-screen buttons remain available." value={enabled} change={change}/></div><div className={`shortcut-list ${enabled?'':'disabled'}`} aria-label="Available keyboard shortcuts"><div><span>Quick search</span><kbd>Ctrl K</kbd></div><div><span>Dashboard</span><kbd>Ctrl 1</kbd></div><div><span>Incoming orders</span><kbd>Ctrl 2</kbd></div><div><span>Live conversations</span><kbd>Ctrl 3</kbd></div><div><span>Print queue</span><kbd>Ctrl 4</kbd></div><div><span>Customers</span><kbd>Ctrl 5</kbd></div><div><span>Printers</span><kbd>Ctrl 6</kbd></div><div><span>Pricing</span><kbd>Ctrl 7</kbd></div><div><span>Payments</span><kbd>Ctrl 8</kbd></div><div><span>Reports</span><kbd>Ctrl 9</kbd></div><div><span>Settings</span><kbd>Ctrl ,</kbd></div><div><span>Add a customer</span><kbd>Ctrl Alt N</kbd></div><div><span>Focus order lookup</span><kbd>Ctrl Alt F</kbd></div><div><span>Scan order QR</span><kbd>Ctrl Alt Q</kbd></div><div><span>Refresh data</span><kbd>Ctrl Alt R</kbd></div><div><span>WhatsApp</span><kbd>Ctrl Alt W</kbd></div><div><span>Development simulator</span><kbd>Ctrl Alt D</kbd></div><div><span>Help</span><kbd>Ctrl Alt H</kbd></div></div></Card>}
 function Toggle({title,detail,value,change,warning=false}:{title:string;detail:string;value:boolean;change:(v:boolean)=>void;warning?:boolean}){return <div className="toggle-row"><div><strong>{title}{warning&&value&&<span className="warning-tag"> ON</span>}</strong><small>{detail}</small></div><button className={`switch ${value?'on':''}`} type="button" role="switch" aria-label={title} aria-checked={value} onClick={()=>change(!value)}><span/></button></div>}
 function LockScreen({configured,onSuccess}:{configured:boolean;onSuccess:(pin:string)=>Promise<void>}){const [pin,setPin]=useState('');const [confirmPin,setConfirmPin]=useState('');const [error,setError]=useState('');const [busy,setBusy]=useState(false);const submit=async(e:React.FormEvent)=>{e.preventDefault();setError('');if(!/^\d{4,12}$/.test(pin)){setError('Use 4 to 12 digits.');return}if(!configured&&pin!==confirmPin){setError('The PIN entries do not match.');return}setBusy(true);try{await onSuccess(pin)}catch(err){setError((err as Error).message)}finally{setBusy(false)}};return <div className="lock-screen"><form className="lock-card" onSubmit={submit}><ShopLogo className="lock-logo"/><div className="eyebrow">PRINTFLOW LK · LOCAL WORKSPACE</div><h1>{configured?'Welcome back':'Protect this shop workspace'}</h1><p>{configured?'Enter the local PIN to open PrintFlow LK.':'Create a PIN to protect customer orders and documents on this computer.'}</p><Field label={configured?'Owner PIN':'Create a 4–12 digit PIN'}><input autoFocus inputMode="numeric" type="password" value={pin} onChange={e=>setPin(e.target.value)} maxLength={12} pattern="[0-9]*"/></Field>{!configured&&<Field label="Confirm PIN"><input inputMode="numeric" type="password" value={confirmPin} onChange={e=>setConfirmPin(e.target.value)} maxLength={12} pattern="[0-9]*"/></Field>}{error&&<div className="pin-error">{error}</div>}<Button busy={busy} className="lock-submit">{configured?'Unlock PrintFlow LK':'Create PIN and continue'}</Button><small className="lock-foot">PIN checks happen locally on this computer.</small></form></div>}
 function Empty({icon:Icon,title,body,action}:{icon:any;title:string;body:string;action?:ReactNode}){return <div className="empty-state"><div><Icon size={22}/></div><strong>{title}</strong><p>{body}</p>{action}</div>}

@@ -13,8 +13,18 @@ import { photoProfileKey, selectedPageIndexes, selectedPhotoPageNumbers } from '
 export interface Printer {name:string;status:string;isDefault:boolean;driver:string;paperSizes:string[];customPaperSizes:Array<{name:string;widthMm:number;heightMm:number}>;paperSources:Array<{name:string;kind:number}>;resolutions:number[];supportsColour:boolean|null;supportsDuplex:boolean|null}
 export class PrintingService {
   private cached:Printer[]=[]
+  private discoveryInFlight:Promise<Printer[]>|null=null
+  private discoveredAt=0
   constructor(private db:PrintFlowDatabase,private docs:DocumentService,private resourcesPath:string,private appPath=process.cwd()){}
-  async refreshPrinters():Promise<Printer[]> {
+  refreshPrinters(force=false):Promise<Printer[]> {
+    if(this.discoveryInFlight)return this.discoveryInFlight
+    if(!force&&this.discoveredAt&&Date.now()-this.discoveredAt<15000)return Promise.resolve(this.cached)
+    const request=this.discoverPrinters().then(rows=>{this.cached=rows;this.discoveredAt=Date.now();return rows})
+    const pending=request.finally(()=>{if(this.discoveryInFlight===pending)this.discoveryInFlight=null})
+    this.discoveryInFlight=pending
+    return pending
+  }
+  private async discoverPrinters():Promise<Printer[]> {
     if(process.platform!=='win32')throw new Error('Installed printer discovery is available in the Windows desktop build.')
     const capabilityScript='Add-Type -AssemblyName System.Drawing; Get-CimInstance Win32_Printer | ForEach-Object { $s=New-Object System.Drawing.Printing.PrinterSettings; $s.PrinterName=$_.Name; $papers=@();$custom=@();$sources=@();$res=@();$canDuplex=$null;try{$canDuplex=[bool]$s.CanDuplex;foreach($p in $s.PaperSizes){$papers+=([string]$p.PaperName);if([int]$p.RawKind -eq 0){$custom+=@{name=[string]$p.PaperName;widthMm=[math]::Round([double]$p.Width*0.254,1);heightMm=[math]::Round([double]$p.Height*0.254,1)}}};foreach($source in $s.PaperSources){$sources+=@{name=[string]$source.SourceName;kind=[int]$source.RawKind}};foreach($resolution in $s.PrinterResolutions){if([int]$resolution.X -gt 0){$res+=([int]$resolution.X)}}}catch{};[pscustomobject]@{Name=[string]$_.Name;PrinterStatus=[int]$_.PrinterStatus;DriverName=[string]$_.DriverName;Default=[bool]$_.Default;PaperSizes=@($papers);CustomPaperSizes=@($custom);PaperSources=@($sources);Resolutions=@($res|Select-Object -Unique);Color=[bool]$_.Color;Duplex=$canDuplex}} | ConvertTo-Json -Depth 6 -Compress'
     const fallbackScript='Get-CimInstance Win32_Printer | Select-Object Name,PrinterStatus,DriverName,Default,PrinterPaperNames,Color,Duplex | ConvertTo-Json -Compress'
@@ -44,7 +54,7 @@ export class PrintingService {
     if(this.db.getSettings().require_payment&&raw.payment_status!=='verified')throw new Error('Payment must be verified before printing this order')
     const previous=this.db.latestPrintJob(raw.id)
     if(previous&&!explicitReprint)throw new Error(`A print job already exists (${previous.status}). Verify the physical output, then use Reprint if another copy is intended.`)
-    const printers=await this.refreshPrinters();const shopSettings=this.db.getSettings();const defaultPrinter=shopSettings.default_printer||printers.find(p=>p.isDefault)?.name
+    const printers=await this.refreshPrinters(true);const shopSettings=this.db.getSettings();const defaultPrinter=shopSettings.default_printer||printers.find(p=>p.isDefault)?.name
     if(!defaultPrinter)throw new Error('No default printer is configured. Choose an installed printer in Settings.')
     const engine=await this.enginePath();const files=this.db.filesForCode(code);if(!files.length)throw new Error('Order has no document files')
     const routes:Array<{files:typeof files;printer:string;settings:FilePrintSettings;selectedPages?:number[]}> = []
@@ -89,7 +99,7 @@ export class PrintingService {
     }catch(error){const detail=submitted?`Partial submission: ${submitted} file(s) were submitted before a later file failed. Check every printer before taking action. `:'';this.db.setJob(jobId,submitted?'Submitted to Printer':'Failed',detail+String(error).slice(0,250));this.db.updateOrder(raw.id,{status:submitted?'Submitted to Printer':'Failed'});throw new Error(detail+String(error))}
     finally{await Promise.all(artifacts.map(artifact=>fs.rm(artifact,{force:true}).catch(()=>{})))}
   }  async testPrint():Promise<{message:string}>{
-    const settings=this.db.getSettings();const printers=await this.refreshPrinters();const printer=settings.default_printer||printers.find(p=>p.isDefault)?.name;if(!printer)throw new Error('No default printer is configured. Choose an installed printer in Settings.')
+    const settings=this.db.getSettings();const printers=await this.refreshPrinters(true);const printer=settings.default_printer||printers.find(p=>p.isDefault)?.name;if(!printer)throw new Error('No default printer is configured. Choose an installed printer in Settings.')
     const engine=await this.enginePath();const doc=await PDFDocument.create();const page=doc.addPage([595.28,841.89]);const font=await doc.embedFont(StandardFonts.Helvetica);page.drawText('PrintFlow LK — Printer Test',{x:50,y:760,size:18,font,color:rgb(0.05,0.35,0.25)});page.drawText(`Printer: ${printer}\nDate: ${new Date().toLocaleString('en-LK',{timeZone:'Asia/Colombo'})}\n\nIf you can read this page, the print test was submitted.`,{x:50,y:700,size:12,font,lineHeight:20});const file=path.join(os.tmpdir(),`printfLow-test-${crypto.randomUUID()}.pdf`);await fs.writeFile(file,await doc.save())
     try{await this.runProcess(engine,['-print-to',printer,'-print-settings','paper=A4,portrait,fit,monochrome,1x,simplex','-silent',file],120000);return {message:`Printer test submitted to ${printer}. Check the printed page.`}}finally{await fs.rm(file,{force:true}).catch(()=>{})}
   }
